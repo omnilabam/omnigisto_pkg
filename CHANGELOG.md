@@ -81,3 +81,27 @@
 * Frame lookup without a usable offset table is indexed once, then each frame is a single range read. File handles are no longer shared between concurrent reads.
 * Encapsulated frames are decoded by transfer syntax in a small isolate pool, and DICOM region reads fetch tiles in parallel.
 * DICOM WSI (only WSI) C-FIND, C-ECHO, C-GET/C-MOVE support
+
+
+## 0.1.8
+* Added native zero-dependency DICOM support for digital pathology specialized instances:
+  * Encapsulated Documents (`DicomEncapsulatedDoc`, SOP Class `1.2.840.10008.5.1.4.1.1.104.*`) extraction of XML, JSON, GeoJSON, and PDF streams (both flat byte streams and fragmented encapsulated sequences).
+  * Microscopy Bulk Simple Annotations (`DicomBulkAnnotations`, `DicomAnnotationGroup`, SOP Class `1.2.840.10008.5.1.4.1.1.91.1`): parsing of `AnnotationGroupSequence` (`0x0069,0x0005` and `0x006A,0x0002`), extraction of Float64 and Float32 coordinates into `Float64List`, polygon point counts, CIELab and RGB colors converted to sRGB `0xAARRGGBB`, algorithm and concept categories.
+  * DICOM Segmentation (`DicomSegmentationMeta`, `DicomSegmentDescription`, SOP Class `1.2.840.10008.5.1.4.1.1.66.4/5`): parsing of `SegmentSequence` (`0x0062,0x0002`), segment labels, categories, tissue types, algorithm metadata, CIELab display colors, and frame-to-segment mapping from `PerFrameFunctionalGroupsSequence`.
+  * DICOM Structured Reporting (`DicomStructuredReport`, `DicomSrNode`, SOP Class `1.2.840.10008.5.1.4.1.1.88.*`) recursive tree traversal of `ContentSequence` (`0x0040,0xA730`) supporting CONTAINER, TEXT, CODE, and SCOORD nodes with graphic types and coordinates.
+  * SOP Class classification via `classifyDicomInstance` and `getDicomInstanceKind`.
+  * Convenience file path overloads for all extraction methods with automatic resource disposal.
+* Added HTAN (Human Tumor Atlas Network) Multiplexed DICOM WSI / CyCIF support:
+  * Grouped DICOM WSI pyramid levels by matrix dimensions (`TotalPixelMatrixColumns` / `TotalPixelMatrixRows`) instead of creating a flat list of per-channel/per-frame levels (e.g., 144 levels).
+  * Added parsing of `DimensionIndexSequence`, `OpticalPathSequence`, `SharedFunctionalGroupsSequence`, and `PerFrameFunctionalGroupsSequence` (`OpticalPathIdentifier`, `Channel`, `SliceProgressiveIndex`, `FrameContentSequence`, `FrameVOILUTSequence`).
+  * Added active channel (marker) and focal plane (`SliceProgressiveIndex`) selection via `DicomSlideFile.selectChannel` / `selectSlideChannel` and per-call parameters.
+  * Added pseudo-color RGB compositing (`DAPI` + 2–3+ fluorescence markers) via `DicomChannelBlend`, `DicomSlideFile.configureDapiComposite`, `configureSlideDapiComposite`, and `setSlideCompositeChannels`.
+  * Added 16-bit grayscale support with DICOM Window/Level (`WindowCenter` / `WindowWidth`, `RescaleSlope` / `RescaleIntercept`, auto-windowing) and `16 -> 8` bit conversion for Skia/Flutter textures (`normalize16BitGrayscaleTo8Bit`, `decode16BitGrayscaleToImage`, `computeAutoWindowLevel16Bit`).
+* Added Leica SCN (`.scn` / `.scn.tiff`, standard TIFF and BigTIFF) format support:
+  * Implemented SCN XML collection parsing (`<scn><collection>...`) from `ImageDescription`, extracting slide metadata (barcode, scanner model, creation date, illumination source, objective power, numerical aperture) and setting `Vendor: Leica`.
+  * Separated macro slide overview (`associations['macro']`) from the main tissue resolution pyramid: views covering the entire slide collection or designated as overview/macro are placed into associations, preventing slide glass overviews from being treated as the highest downsample pyramid level (`upLayer`).
+  * Grouped `<image>` elements into pyramid resolution levels by `<view>` (offset and dimensions) to avoid mixing zoom levels and separate series; ensured brightfield slides preserve all downsampled resolution layers by size without collapsing into pseudo-channels.
+  * Added fluorescence and multiplexed SCN support: extracting channel metadata (dye/fluorophore name, pseudocolor, wavelength) from `illuminationSettings` and `<channel>` tags into `DicomChannelInfo`.
+  * Added unified multi-channel API compatible with DICOM: `getSlideChannels`, `selectSlideChannel`, `setSlideCompositeChannels`, `configureSlideDapiComposite`, and `setSlideWindowLevel` for channel switching and multi-color RGB compositing.
+  * Added robust TIFF/BigTIFF IFD traversal and error recovery: IFD header validation and auto-discovery (`_discoverAllTiffIfds`) for broken or truncated IFD chains (fixing "Error, no levels info in svs file"), automatic JPEG SOI signature validation, and detection/correction of shifted `TileOffsets` on intermediate zoom levels (supporting brightfield SCN400 scanner firmware variations).
+  * Full integration across `openSvsFile`, `readFullSvsMetadata`, `readSvsMetadata`, `extractSvsTile`, `extractSvsTileAsImage`, `extractSvsLevelImage`, `extractSvsImage`, and `readRegion`.

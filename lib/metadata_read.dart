@@ -13,10 +13,14 @@ import 'package:omnigisto_pkg/types/types.dart';
 import 'src/hamamatsu/ndpi.dart';
 import 'src/hamamatsu/slide.dart';
 import 'src/hamamatsu/vms.dart';
+import 'src/dicom/dicom.dart';
 import 'src/dicom/dicom_slide.dart';
 export 'src/dicom/dicom_slide.dart';
+import 'src/leica/leica_scn.dart';
+import 'src/leica/leica_slide.dart';
+export 'src/leica/leica_slide.dart';
 
-/// Opens an SVS, Hamamatsu NDPI, VMS or VMU file at the specified [path].
+/// Opens an SVS, Hamamatsu NDPI, VMS, VMU, or DICOM WSI file/folder at the specified [path].
 ///
 /// Supports both standard TIFF (Magic 42) and BigTIFF (Magic 43, 64-bit offsets).
 /// [maxConcurrency] defines the maximum number of concurrent file handles in the pool
@@ -35,12 +39,24 @@ Future<SvsFile?> openSvsFile(
   int? virtualTileHeight,
   int? mcuRowsPerTile,
   String? seriesInstanceUid,
+  Object? activeChannel,
+  int activeSlice = 0,
+  List<DicomChannelBlend>? compositeChannels,
+  double? windowCenter,
+  double? windowWidth,
+  bool autoWindowLevel = false,
 }) async {
   if (await FileSystemEntity.isDirectory(path)) {
     return await openDicomFolder(
       path,
       maxConcurrency: maxConcurrency,
       seriesInstanceUid: seriesInstanceUid,
+      activeChannel: activeChannel,
+      activeSlice: activeSlice,
+      compositeChannels: compositeChannels,
+      windowCenter: windowCenter,
+      windowWidth: windowWidth,
+      autoWindowLevel: autoWindowLevel,
     );
   }
   final file = File(path);
@@ -62,6 +78,25 @@ Future<SvsFile?> openSvsFile(
     } else if (byteOrder == 'MM') {
       endian = Endian.big;
     } else {
+      final length = await raf.length();
+      if (length >= 132) {
+        await raf.setPosition(128);
+        final dicm = await raf.read(4);
+        if (dicm.length == 4 && String.fromCharCodes(dicm) == 'DICM') {
+          await raf.close();
+          return await openDicomFolder(
+            path,
+            maxConcurrency: maxConcurrency,
+            seriesInstanceUid: seriesInstanceUid,
+            activeChannel: activeChannel,
+            activeSlice: activeSlice,
+            compositeChannels: compositeChannels,
+            windowCenter: windowCenter,
+            windowWidth: windowWidth,
+            autoWindowLevel: autoWindowLevel,
+          );
+        }
+      }
       return await openHamamatsuSet(
         raf,
         path,
@@ -92,6 +127,21 @@ Future<SvsFile?> openSvsFile(
         );
       }
       if (ifdOffset != 0) {
+        final leica = await openLeicaScnFile(
+          raf,
+          path,
+          endian,
+          ifdOffset,
+          false,
+          maxConcurrency,
+          activeChannel: activeChannel,
+          compositeChannels: compositeChannels,
+          windowCenter: windowCenter,
+          windowWidth: windowWidth,
+          autoWindowLevel: autoWindowLevel,
+        );
+        if (leica != null) return leica;
+
         final length = await raf.length();
         if (ifdOffset > length - 2) throw const FormatException('Invalid TIFF IFD offset');
         await raf.setPosition(ifdOffset);
@@ -116,6 +166,22 @@ Future<SvsFile?> openSvsFile(
         return null;
       }
       final ifdOffset = bd.getUint64(8, endian);
+      if (ifdOffset != 0) {
+        final leica = await openLeicaScnFile(
+          raf,
+          path,
+          endian,
+          ifdOffset,
+          true,
+          maxConcurrency,
+          activeChannel: activeChannel,
+          compositeChannels: compositeChannels,
+          windowCenter: windowCenter,
+          windowWidth: windowWidth,
+          autoWindowLevel: autoWindowLevel,
+        );
+        if (leica != null) return leica;
+      }
       return SvsFile(raf, endian, ifdOffset, true, path, maxConcurrency);
     } else {
       await raf.close();
@@ -145,6 +211,22 @@ Future<Uint8List?> extractSvsImage(SvsFile svs, String type) async {
     svs.ensureOpen();
     try {
       return await svs.associations[type]?.readImage();
+    } catch (_) {
+      return null;
+    }
+  }
+  if (svs is LeicaSlideFile) {
+    svs.ensureOpen();
+    try {
+      return await svs.readAssociatedImage(type);
+    } catch (_) {
+      return null;
+    }
+  }
+  if (svs.cachedLeicaData is LeicaSlideFile) {
+    final leica = svs.cachedLeicaData as LeicaSlideFile;
+    try {
+      return await leica.readAssociatedImage(type);
     } catch (_) {
       return null;
     }
@@ -236,7 +318,11 @@ Future<img.Image?> extractSvsImageAsImage(
   if (svs is DicomSlideFile) {
     svs.ensureOpen();
     try {
-      return await svs.associations[type]?.readImageDecoded(applyColorScheme: applyColorScheme);
+      return await svs.associations[type]?.readImageDecoded(
+        applyColorScheme: applyColorScheme,
+        applyDisplayColor: applyDisplayColor,
+        displayColor: displayColor,
+      );
     } catch (_) {
       return null;
     }
@@ -251,6 +337,32 @@ Future<img.Image?> extractSvsImageAsImage(
         return _applyDisplayColorToImage(image, displayColor);
       }
       return image;
+    } catch (_) {
+      return null;
+    }
+  }
+  if (svs is LeicaSlideFile) {
+    svs.ensureOpen();
+    try {
+      return await svs.readAssociatedImageDecoded(
+        type,
+        applyColorScheme: applyColorScheme,
+        applyDisplayColor: applyDisplayColor,
+        displayColor: displayColor,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+  if (svs.cachedLeicaData is LeicaSlideFile) {
+    final leica = svs.cachedLeicaData as LeicaSlideFile;
+    try {
+      return await leica.readAssociatedImageDecoded(
+        type,
+        applyColorScheme: applyColorScheme,
+        applyDisplayColor: applyDisplayColor,
+        displayColor: displayColor,
+      );
     } catch (_) {
       return null;
     }
@@ -659,7 +771,48 @@ class _TiledLevelFullData {
   });
 }
 
+({List<_TiledLevelInfo> levels, Uint8List? globalJpegTables, int? globalDisplayColor}) _collectLeicaTiledLevels(LeicaSlideFile leica) {
+  final levels = <_TiledLevelInfo>[];
+  for (final lvl in leica.levels) {
+    final raster = lvl.channels[leica.activeChannel] ?? lvl.channels.values.firstOrNull;
+    if (raster != null) {
+      final info = _TiledLevelInfo(
+        ifdOffset: raster.ifdOffset,
+        width: raster.width,
+        height: raster.height,
+        tileWidth: raster.tileWidth,
+        tileHeight: raster.tileHeight,
+      );
+      info.fullData = _TiledLevelFullData(
+        compression: raster.compression,
+        samplesPerPixel: raster.samplesPerPixel,
+        predictor: raster.predictor,
+        photometricInterpretation: raster.photometricInterpretation,
+        tileOffsets: raster.tileOffsets,
+        tileByteCounts: raster.tileByteCounts,
+        jpegTables: raster.jpegTables,
+        iccProfile: raster.iccProfile,
+        colorMap: raster.colorMap,
+        displayColor: raster.displayColor,
+      );
+      levels.add(info);
+    }
+  }
+  return (
+    levels: levels,
+    globalJpegTables: leica.cachedGlobalJpegTables,
+    globalDisplayColor: leica.activeChannelColor,
+  );
+}
+
 Future<({List<_TiledLevelInfo> levels, Uint8List? globalJpegTables, int? globalDisplayColor})> _collectTiledLevels(SvsFile svs) async {
+  if (svs is LeicaSlideFile) {
+    return _collectLeicaTiledLevels(svs);
+  }
+  if (svs.cachedLeicaData is LeicaSlideFile) {
+    return _collectLeicaTiledLevels(svs.cachedLeicaData as LeicaSlideFile);
+  }
+
   final raf = svs.raf;
   final endian = svs.endian;
   final isBigTiff = svs.isBigTiff;
@@ -701,6 +854,20 @@ Future<({List<_TiledLevelInfo> levels, Uint8List? globalJpegTables, int? globalD
       } else if (entry.tag == 270 && globalDisplayColor == null) {
         final description = await _readTiffString(raf, entry.count, entry.valueOffset, inlineMaxBytes: entry.inlineMaxBytes, entryBd: entry.entryBd, offsetInEntry: entry.offsetInEntry);
         if (description != null) {
+          if (LeicaScnCollection.isScnXml(description)) {
+            final leica = await openLeicaScnFile(
+              raf,
+              svs.filePath,
+              endian,
+              svs.firstIfdOffset,
+              isBigTiff,
+              svs.maxConcurrency,
+            );
+            if (leica != null) {
+              svs.cachedLeicaData = leica;
+              return _collectLeicaTiledLevels(leica);
+            }
+          }
           final props = _parseAperioDescription(description);
           globalDisplayColor = parseDisplayColor(props['DisplayColor']);
         }
@@ -893,6 +1060,9 @@ Future<Uint8List?> extractSvsTile(
   int layerIndex,
   int tileX,
   int tileY, {
+  int? channel,
+  String? channelName,
+  int? slice,
   CancellationToken? cancelToken,
 }) async {
   if (cancelToken?.isCancelled == true) {
@@ -902,7 +1072,14 @@ Future<Uint8List?> extractSvsTile(
   if (svs is DicomSlideFile) {
     final level = svs.levelAt(layerIndex, tileX, tileY);
     try {
-      final bytes = await level?.readTile(tileX, tileY, cancelToken: cancelToken);
+      final bytes = await level?.readTile(
+        tileX,
+        tileY,
+        channel: channel,
+        channelName: channelName,
+        slice: slice,
+        cancelToken: cancelToken,
+      );
       return cancelToken?.isCancelled == true ? null : bytes;
     } catch (_) {
       return null;
@@ -917,6 +1094,30 @@ Future<Uint8List?> extractSvsTile(
     } catch (_) {
       return null;
     }
+  }
+
+  if (svs is LeicaSlideFile) {
+    return svs.readTile(
+      layerIndex,
+      tileX,
+      tileY,
+      channel: channel,
+      channelName: channelName,
+      slice: slice,
+      cancelToken: cancelToken,
+    );
+  }
+  if (svs.cachedLeicaData is LeicaSlideFile) {
+    final leica = svs.cachedLeicaData as LeicaSlideFile;
+    return leica.readTile(
+      layerIndex,
+      tileX,
+      tileY,
+      channel: channel,
+      channelName: channelName,
+      slice: slice,
+      cancelToken: cancelToken,
+    );
   }
 
   final collected = await _getOrCollectTiledLevels(svs);
@@ -984,6 +1185,13 @@ Future<img.Image?> extractSvsTileAsImage(
   bool applyColorScheme = true,
   bool applyDisplayColor = true,
   int? displayColor,
+  int? channel,
+  String? channelName,
+  int? slice,
+  List<DicomChannelBlend>? compositeChannels,
+  double? windowCenter,
+  double? windowWidth,
+  bool? autoWindow,
   CancellationToken? cancelToken,
 }) async {
   if (cancelToken?.isCancelled == true) {
@@ -993,10 +1201,19 @@ Future<img.Image?> extractSvsTileAsImage(
   if (svs is DicomSlideFile) {
     final level = svs.levelAt(layerIndex, tileX, tileY);
     try {
-      final image = await level?.readTileImage(tileX, tileY,
+      final image = await level?.readTileImage(
+        tileX,
+        tileY,
         applyColorScheme: applyColorScheme,
         applyDisplayColor: applyDisplayColor,
         displayColor: displayColor,
+        channel: channel,
+        channelName: channelName,
+        slice: slice,
+        compositeChannels: compositeChannels,
+        windowCenter: windowCenter,
+        windowWidth: windowWidth,
+        autoWindow: autoWindow,
         cancelToken: cancelToken,
       );
       return cancelToken?.isCancelled == true ? null : image;
@@ -1018,6 +1235,44 @@ Future<img.Image?> extractSvsTileAsImage(
     } catch (_) {
       return null;
     }
+  }
+
+  if (svs is LeicaSlideFile) {
+    return svs.readTileImage(
+      layerIndex,
+      tileX,
+      tileY,
+      applyColorScheme: applyColorScheme,
+      applyDisplayColor: applyDisplayColor,
+      displayColor: displayColor,
+      channel: channel,
+      channelName: channelName,
+      slice: slice,
+      compositeChannels: compositeChannels,
+      windowCenter: windowCenter,
+      windowWidth: windowWidth,
+      autoWindow: autoWindow,
+      cancelToken: cancelToken,
+    );
+  }
+  if (svs.cachedLeicaData is LeicaSlideFile) {
+    final leica = svs.cachedLeicaData as LeicaSlideFile;
+    return leica.readTileImage(
+      layerIndex,
+      tileX,
+      tileY,
+      applyColorScheme: applyColorScheme,
+      applyDisplayColor: applyDisplayColor,
+      displayColor: displayColor,
+      channel: channel,
+      channelName: channelName,
+      slice: slice,
+      compositeChannels: compositeChannels,
+      windowCenter: windowCenter,
+      windowWidth: windowWidth,
+      autoWindow: autoWindow,
+      cancelToken: cancelToken,
+    );
   }
 
   final collected = await _getOrCollectTiledLevels(svs);
@@ -1117,6 +1372,13 @@ Future<img.Image?> extractSvsTileAsImage(
 Future<Uint8List?> extractSvsLevelImage(
   SvsFile svs,
   int layerIndex, {
+  int? channel,
+  String? channelName,
+  int? slice,
+  List<DicomChannelBlend>? compositeChannels,
+  double? windowCenter,
+  double? windowWidth,
+  bool? autoWindow,
   CancellationToken? cancelToken,
 }) async {
   if (cancelToken?.isCancelled == true) return null;
@@ -1124,7 +1386,16 @@ Future<Uint8List?> extractSvsLevelImage(
     svs.ensureOpen();
     if (layerIndex < 0 || layerIndex >= svs.levels.length) return null;
     try {
-      final bytes = await svs.levels[layerIndex].readImage(cancelToken: cancelToken);
+      final bytes = await svs.levels[layerIndex].readImage(
+        channel: channel,
+        channelName: channelName,
+        slice: slice,
+        compositeChannels: compositeChannels,
+        windowCenter: windowCenter,
+        windowWidth: windowWidth,
+        autoWindow: autoWindow,
+        cancelToken: cancelToken,
+      );
       return cancelToken?.isCancelled == true ? null : bytes;
     } catch (_) {
       return null;
@@ -1140,7 +1411,160 @@ Future<Uint8List?> extractSvsLevelImage(
       return null;
     }
   }
+  if (svs is LeicaSlideFile) {
+    return svs.readLevelImage(
+      layerIndex,
+      channel: channel,
+      channelName: channelName,
+      slice: slice,
+      compositeChannels: compositeChannels,
+      windowCenter: windowCenter,
+      windowWidth: windowWidth,
+      autoWindow: autoWindow,
+      cancelToken: cancelToken,
+    );
+  }
+  if (svs.cachedLeicaData is LeicaSlideFile) {
+    final leica = svs.cachedLeicaData as LeicaSlideFile;
+    return leica.readLevelImage(
+      layerIndex,
+      channel: channel,
+      channelName: channelName,
+      slice: slice,
+      compositeChannels: compositeChannels,
+      windowCenter: windowCenter,
+      windowWidth: windowWidth,
+      autoWindow: autoWindow,
+      cancelToken: cancelToken,
+    );
+  }
   return null;
+}
+
+/// Returns the list of fluorescence/multiplex channels available on the slide.
+/// For classic single-channel brightfield SVS/NDPI slides, returns an empty list.
+List<DicomChannelInfo> getSlideChannels(SvsFile svs) {
+  if (svs is DicomSlideFile) {
+    return svs.channels;
+  }
+  if (svs is LeicaSlideFile) {
+    return svs.channels;
+  }
+  if (svs.cachedLeicaData is LeicaSlideFile) {
+    return (svs.cachedLeicaData as LeicaSlideFile).channels;
+  }
+  return const [];
+}
+
+/// Selects a single active channel (marker) by 0-based [int] index or [String] name/ID on a [DicomSlideFile] or [LeicaSlideFile].
+bool selectSlideChannel(
+  SvsFile svs,
+  Object channelIndexOrName, {
+  int? displayColor,
+  double? windowCenter,
+  double? windowWidth,
+  int? slice,
+}) {
+  if (svs is DicomSlideFile) {
+    return svs.selectChannel(
+      channelIndexOrName,
+      displayColor: displayColor,
+      windowCenter: windowCenter,
+      windowWidth: windowWidth,
+      slice: slice,
+    );
+  }
+  if (svs is LeicaSlideFile) {
+    return svs.selectChannel(
+      channelIndexOrName,
+      displayColor: displayColor,
+      windowCenter: windowCenter,
+      windowWidth: windowWidth,
+      slice: slice,
+    );
+  }
+  if (svs.cachedLeicaData is LeicaSlideFile) {
+    return (svs.cachedLeicaData as LeicaSlideFile).selectChannel(
+      channelIndexOrName,
+      displayColor: displayColor,
+      windowCenter: windowCenter,
+      windowWidth: windowWidth,
+      slice: slice,
+    );
+  }
+  return false;
+}
+
+/// Sets or clears a multi-channel pseudo-color RGB composite on a [DicomSlideFile] or [LeicaSlideFile].
+void setSlideCompositeChannels(
+  SvsFile svs,
+  List<DicomChannelBlend>? compositeChannels, {
+  int? slice,
+}) {
+  if (svs is DicomSlideFile) {
+    svs.setCompositeChannels(compositeChannels, slice: slice);
+  }
+  if (svs is LeicaSlideFile) {
+    svs.setCompositeChannels(compositeChannels, slice: slice);
+  }
+  if (svs.cachedLeicaData is LeicaSlideFile) {
+    (svs.cachedLeicaData as LeicaSlideFile).setCompositeChannels(compositeChannels, slice: slice);
+  }
+}
+
+/// Configures a pseudo-colored RGB composite combining DAPI (default Blue `0x0000FF`)
+/// with 1 to 3+ fluorescence markers on a [DicomSlideFile] or [LeicaSlideFile].
+List<DicomChannelBlend> configureSlideDapiComposite(
+  SvsFile svs, {
+  Object? dapiChannel,
+  List<Object>? markers,
+  List<int>? markerColors,
+  int dapiColor = DicomChannelBlend.blueDapi,
+  double dapiWeight = 1.0,
+  double markerWeight = 1.0,
+  double? windowCenter,
+  double? windowWidth,
+  bool? autoWindow,
+}) {
+  if (svs is DicomSlideFile) {
+    return svs.configureDapiComposite(
+      dapiChannel: dapiChannel,
+      markers: markers ?? const [],
+      markerColors: markerColors,
+      dapiColor: dapiColor,
+      dapiWeight: dapiWeight,
+      markerWeight: markerWeight,
+      windowCenter: windowCenter,
+      windowWidth: windowWidth,
+      autoWindow: autoWindow,
+    );
+  }
+  if (svs is LeicaSlideFile) {
+    return svs.configureDapiComposite();
+  }
+  if (svs.cachedLeicaData is LeicaSlideFile) {
+    return (svs.cachedLeicaData as LeicaSlideFile).configureDapiComposite();
+  }
+  return const [];
+}
+
+/// Sets the active Window Center / Window Width for 16-bit grayscale normalization on a [DicomSlideFile] or [LeicaSlideFile].
+void setSlideWindowLevel(
+  SvsFile svs, {
+  double? center,
+  double? width,
+  bool? auto,
+}) {
+  if (svs is DicomSlideFile) {
+    svs.setWindowLevel(center: center, width: width, auto: auto);
+  }
+  if (svs is LeicaSlideFile) {
+    svs.setWindowLevel(center: center, width: width, auto: auto);
+  }
+  if (svs.cachedLeicaData is LeicaSlideFile) {
+    (svs.cachedLeicaData as LeicaSlideFile)
+        .setWindowLevel(center: center, width: width, auto: auto);
+  }
 }
 
 /// Enables virtual tiling for Hamamatsu slides, aggregating micro-tiles into larger tiles.
@@ -1191,6 +1615,13 @@ Future<img.Image?> readRegion(
   bool applyColorScheme = true,
   bool applyDisplayColor = true,
   int? displayColor,
+  int? channel,
+  String? channelName,
+  int? slice,
+  List<DicomChannelBlend>? compositeChannels,
+  double? windowCenter,
+  double? windowWidth,
+  bool? autoWindow,
   CancellationToken? cancelToken,
 }) async {
   if (width <= 0 || height <= 0 || cancelToken?.isCancelled == true) {
@@ -1207,12 +1638,18 @@ Future<img.Image?> readRegion(
         width,
         height,
         applyColorScheme: applyColorScheme,
+        applyDisplayColor: applyDisplayColor,
+        displayColor: displayColor,
+        channel: channel,
+        channelName: channelName,
+        slice: slice,
+        compositeChannels: compositeChannels,
+        windowCenter: windowCenter,
+        windowWidth: windowWidth,
+        autoWindow: autoWindow,
         cancelToken: cancelToken,
       );
       if (cancelToken?.isCancelled == true) return null;
-      if (image != null && applyDisplayColor && displayColor != null && displayColor != 0) {
-        return _applyDisplayColorToImage(image, displayColor);
-      }
       return image;
     } catch (_) {
       return null;
@@ -1239,6 +1676,48 @@ Future<img.Image?> readRegion(
     } catch (_) {
       return null;
     }
+  }
+
+  if (svs is LeicaSlideFile) {
+    return svs.readRegion(
+      layerIndex,
+      x,
+      y,
+      width,
+      height,
+      applyColorScheme: applyColorScheme,
+      applyDisplayColor: applyDisplayColor,
+      displayColor: displayColor,
+      channel: channel,
+      channelName: channelName,
+      slice: slice,
+      compositeChannels: compositeChannels,
+      windowCenter: windowCenter,
+      windowWidth: windowWidth,
+      autoWindow: autoWindow,
+      cancelToken: cancelToken,
+    );
+  }
+  if (svs.cachedLeicaData is LeicaSlideFile) {
+    final leica = svs.cachedLeicaData as LeicaSlideFile;
+    return leica.readRegion(
+      layerIndex,
+      x,
+      y,
+      width,
+      height,
+      applyColorScheme: applyColorScheme,
+      applyDisplayColor: applyDisplayColor,
+      displayColor: displayColor,
+      channel: channel,
+      channelName: channelName,
+      slice: slice,
+      compositeChannels: compositeChannels,
+      windowCenter: windowCenter,
+      windowWidth: windowWidth,
+      autoWindow: autoWindow,
+      cancelToken: cancelToken,
+    );
   }
 
   final collected = await _getOrCollectTiledLevels(svs);
@@ -1336,6 +1815,13 @@ Future<img.Image?> extractSvsRegionAsImage(
   bool applyColorScheme = true,
   bool applyDisplayColor = true,
   int? displayColor,
+  int? channel,
+  String? channelName,
+  int? slice,
+  List<DicomChannelBlend>? compositeChannels,
+  double? windowCenter,
+  double? windowWidth,
+  bool? autoWindow,
   CancellationToken? cancelToken,
 }) => readRegion(
   svs,
@@ -1347,6 +1833,13 @@ Future<img.Image?> extractSvsRegionAsImage(
   applyColorScheme: applyColorScheme,
   applyDisplayColor: applyDisplayColor,
   displayColor: displayColor,
+  channel: channel,
+  channelName: channelName,
+  slice: slice,
+  compositeChannels: compositeChannels,
+  windowCenter: windowCenter,
+  windowWidth: windowWidth,
+  autoWindow: autoWindow,
   cancelToken: cancelToken,
 );
 
@@ -1361,6 +1854,13 @@ Future<Uint8List?> extractSvsRegion(
   bool applyColorScheme = true,
   bool applyDisplayColor = true,
   int? displayColor,
+  int? channel,
+  String? channelName,
+  int? slice,
+  List<DicomChannelBlend>? compositeChannels,
+  double? windowCenter,
+  double? windowWidth,
+  bool? autoWindow,
   CancellationToken? cancelToken,
   int quality = 90,
 }) async {
@@ -1374,6 +1874,13 @@ Future<Uint8List?> extractSvsRegion(
     applyColorScheme: applyColorScheme,
     applyDisplayColor: applyDisplayColor,
     displayColor: displayColor,
+    channel: channel,
+    channelName: channelName,
+    slice: slice,
+    compositeChannels: compositeChannels,
+    windowCenter: windowCenter,
+    windowWidth: windowWidth,
+    autoWindow: autoWindow,
     cancelToken: cancelToken,
   );
   if (image == null || cancelToken?.isCancelled == true) return null;
@@ -1846,6 +2353,10 @@ Future<List<int>> _readTiffArray(
 Future<SvsFullMetadata?> readFullSvsMetadata(SvsFile svs) async {
   if (svs is DicomSlideFile) return svs.fullMetadata();
   if (svs is HamamatsuFile) return svs.fullMetadata();
+  if (svs is LeicaSlideFile) return svs.fullMetadata();
+  if (svs.cachedLeicaData is LeicaSlideFile) {
+    return (svs.cachedLeicaData as LeicaSlideFile).fullMetadata();
+  }
   return await svs.synchronized(() async {
     final raf = svs.raf;
     final endian = svs.endian;
@@ -1881,6 +2392,20 @@ Future<SvsFullMetadata?> readFullSvsMetadata(SvsFile svs) async {
         } else if (entry.tag == 270) {
           description = await _readTiffString(raf, entry.count, entry.valueOffset, inlineMaxBytes: entry.inlineMaxBytes, entryBd: entry.entryBd, offsetInEntry: entry.offsetInEntry);
           if (description != null) {
+            if (LeicaScnCollection.isScnXml(description)) {
+              final leica = await openLeicaScnFile(
+                raf,
+                svs.filePath,
+                endian,
+                svs.firstIfdOffset,
+                isBigTiff,
+                svs.maxConcurrency,
+              );
+              if (leica != null) {
+                svs.cachedLeicaData = leica;
+                return leica.fullMetadata();
+              }
+            }
             properties = _parseAperioDescription(description);
           }
         } else if (entry.tag == 330) {
@@ -2022,6 +2547,10 @@ Future<SvsFullMetadata?> readFullSvsMetadata(SvsFile svs) async {
 Future<SvsMetadata?> readSvsMetadata(SvsFile svs) async {
   if (svs is DicomSlideFile) return svs.metadata();
   if (svs is HamamatsuFile) return svs.metadata();
+  if (svs is LeicaSlideFile) return svs.metadata();
+  if (svs.cachedLeicaData is LeicaSlideFile) {
+    return (svs.cachedLeicaData as LeicaSlideFile).metadata();
+  }
   return await svs.synchronized(() async {
     final raf = svs.raf;
     final endian = svs.endian;
@@ -2053,6 +2582,20 @@ Future<SvsMetadata?> readSvsMetadata(SvsFile svs) async {
         } else if (entry.tag == 270) {
           final description = await _readTiffString(raf, entry.count, entry.valueOffset, inlineMaxBytes: entry.inlineMaxBytes, entryBd: entry.entryBd, offsetInEntry: entry.offsetInEntry);
           if (description != null) {
+            if (LeicaScnCollection.isScnXml(description)) {
+              final leica = await openLeicaScnFile(
+                raf,
+                svs.filePath,
+                endian,
+                svs.firstIfdOffset,
+                isBigTiff,
+                svs.maxConcurrency,
+              );
+              if (leica != null) {
+                svs.cachedLeicaData = leica;
+                return leica.metadata();
+              }
+            }
             properties = _parseAperioDescription(description);
           }
         }
@@ -2072,6 +2615,34 @@ Future<SvsMetadata?> readSvsMetadata(SvsFile svs) async {
 }
 
 Map<String, String> _parseAperioDescription(String description) {
+  if (LeicaScnCollection.isScnXml(description)) {
+    final col = LeicaScnCollection.parseXml(description);
+    if (col != null) {
+      final props = <String, String>{};
+      props['Vendor'] = 'Leica';
+      props['vendor'] = 'leica';
+      props['openslide.vendor'] = 'leica';
+      if (col.barcode != null && col.barcode!.isNotEmpty) {
+        props['leica.barcode'] = col.barcode!;
+        props['barcode'] = col.barcode!;
+      }
+      final img = col.images.firstOrNull;
+      if (img != null) {
+        if (img.creationDate != null) props['leica.creation-date'] = img.creationDate!;
+        if (img.deviceModel != null) props['leica.device-model'] = img.deviceModel!;
+        if (img.deviceVersion != null) props['leica.device-version'] = img.deviceVersion!;
+        if (img.illuminationSource != null) props['leica.illumination-source'] = img.illuminationSource!;
+        if (img.objective != null) {
+          props['leica.objective'] = img.objective!;
+          props['AppMag'] = img.objective!;
+          props['openslide.objective-power'] = img.objective!;
+        }
+        if (img.numericalAperture != null) props['leica.aperture'] = img.numericalAperture!;
+      }
+      return props;
+    }
+  }
+
   final Map<String, String> props = {};
   final lines = description.split(RegExp(r'[|\n\r]'));
 
@@ -2124,21 +2695,21 @@ String? _determineImageType(
   int? tileWidth,
   int? tileHeight,
 ) {
-  if (tileWidth != null && tileHeight != null) {
-    return 'level';
-  }
-
   if (description != null) {
     final descLower = description.toLowerCase();
-    if (descLower.contains('label') || descLower.contains('barcode')) {
-      return 'label';
-    } else if (descLower.contains('macro') || descLower.contains('overview')) {
+    if (descLower.contains('macro') || descLower.contains('overview')) {
       return 'macro';
+    } else if (descLower.contains('label') || descLower.contains('barcode')) {
+      return 'label';
     } else if (descLower.contains('thumbnail') ||
         descLower.contains('thumb') ||
         descLower.contains('->')) {
       return 'thumbnail';
     }
+  }
+
+  if (tileWidth != null && tileHeight != null) {
+    return 'level';
   }
 
   if (tileWidth == null && tileHeight == null && width > 0 && height > 0) {

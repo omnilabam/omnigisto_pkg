@@ -1,6 +1,6 @@
 name: omnigisto_pkg
-description: "A lightweight Flutter/Dart library for reading Aperio SVS, Hamamatsu NDPI/VMS/VMU and Dicom metadata, extracting tiles and associated images, DICOM WSI support."
-version: 0.1.7
+description: "A lightweight Flutter/Dart library for reading Aperio SVS, Hamamatsu NDPI/VMS/VMU, Leica SCN, HTAN (Human Tumor Atlas Network) and Dicom metadata, extracting tiles and associated images, DICOM WSI support."
+version: 0.1.8
 homepage: https://github.com/omnilabam/omnigisto_pkg
 repository: https://github.com/omnilabam/omnigisto_pkg
 issue_tracker: https://github.com/omnilabam/omnigisto_pkg/issues
@@ -10,8 +10,6 @@ topics:
   - microscopy
   - pathology
   - wsi
-
-
 environment:
   sdk: ^3.3.0
 

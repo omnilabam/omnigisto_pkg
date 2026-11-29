@@ -6,3 +6,7 @@ export 'src/dicom/dicom_echo.dart';
 export 'src/dicom/dicom_store.dart';
 export 'src/dicom/dicom_find.dart';
 export 'src/dicom/dicom_retrieve.dart';
+export 'src/dicom/dicom_annotation_models.dart';
+export 'src/dicom/dicom_annotations.dart';
+export 'src/leica/leica_scn.dart';
+export 'src/leica/leica_slide.dart';

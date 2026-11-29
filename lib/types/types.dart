@@ -244,6 +244,9 @@ class SvsFile {
   /// Internal cache for global DisplayColor.
   int? cachedGlobalDisplayColor;
 
+  /// Internal cache for Leica SCN data if the slide is a Leica SCN file.
+  Object? cachedLeicaData;
+
   /// Creates an [SvsFile] instance.
   ///
   /// [maxConcurrency] specifies the maximum number of concurrent file handles used for parallel reads (default: 4).

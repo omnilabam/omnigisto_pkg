@@ -36,3 +36,5 @@ migrate_working_dir/
 /test/helpers/*
 !/test/helpers/hamamatsu_jpeg_fixture.dart
 /example/test/
+/skills/
+/test/

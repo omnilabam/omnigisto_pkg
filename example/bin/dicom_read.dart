@@ -15,7 +15,8 @@ Future<void> main(List<String> args) async {
   if (parsed.path == null) {
     stderr.writeln(
       'Usage: dart run example/bin/dicom_read.dart <file-or-folder> '
-      '[--series <uid>] [--tile x,y] [--region x,y,w,h] [--level n] [--out file.jpg]',
+      '[--series <uid>] [--channel <index-or-name>] [--composite <marker1,marker2>] '
+      '[--window <center,width>] [--tile x,y] [--region x,y,w,h] [--level n] [--out file.jpg]',
     );
     exitCode = 64;
     return;
@@ -24,6 +25,9 @@ Future<void> main(List<String> args) async {
   final slide = await openDicomSlide(
     parsed.path!,
     seriesInstanceUid: parsed.series,
+    activeChannel: parsed.channel,
+    windowCenter: parsed.window?.$1,
+    windowWidth: parsed.window?.$2,
   );
   if (slide == null) {
     stderr.writeln('Not a readable DICOM slide: ${parsed.path}');
@@ -32,6 +36,10 @@ Future<void> main(List<String> args) async {
   }
 
   try {
+    if (parsed.composite != null && parsed.composite!.isNotEmpty) {
+      slide.configureDapiComposite(markers: parsed.composite!);
+    }
+
     final full = slide.fullMetadata();
     stdout.writeln('levels: ${full.levels.length}');
     for (var i = 0; i < full.levels.length; i++) {
@@ -41,6 +49,15 @@ Future<void> main(List<String> args) async {
         'tile ${level.tileWidth}x${level.tileHeight} '
         'downsample ${level.downsample}',
       );
+    }
+    if (slide.channels.isNotEmpty) {
+      stdout.writeln(
+        'channels (${slide.channelCount}): '
+        '${slide.channels.map((c) => '${c.index}:${c.name}').join(', ')}',
+      );
+    }
+    if (slide.sliceCount > 1) {
+      stdout.writeln('slices: ${slide.sliceCount}');
     }
     if (full.associations.isNotEmpty) {
       stdout.writeln('associations: ${full.associations.keys.join(', ')}');
@@ -80,6 +97,9 @@ Future<void> main(List<String> args) async {
 class _Args {
   final String? path;
   final String? series;
+  final String? channel;
+  final List<String>? composite;
+  final (double, double)? window;
   final int level;
   final (int, int)? tile;
   final (int, int, int, int)? region;
@@ -88,6 +108,9 @@ class _Args {
   const _Args({
     this.path,
     this.series,
+    this.channel,
+    this.composite,
+    this.window,
     this.level = 0,
     this.tile,
     this.region,
@@ -97,6 +120,9 @@ class _Args {
   static _Args parse(List<String> args) {
     String? path;
     String? series;
+    String? channel;
+    List<String>? composite;
+    (double, double)? window;
     var level = 0;
     (int, int)? tile;
     (int, int, int, int)? region;
@@ -108,6 +134,21 @@ class _Args {
       switch (arg) {
         case '--series':
           series = next();
+        case '--channel':
+          channel = next();
+        case '--composite':
+          composite = next()
+              .split(',')
+              .map((s) => s.trim())
+              .where((s) => s.isNotEmpty)
+              .toList();
+        case '--window':
+          final parts = next().split(',');
+          if (parts.length == 2) {
+            final c = double.tryParse(parts[0]);
+            final w = double.tryParse(parts[1]);
+            if (c != null && w != null) window = (c, w);
+          }
         case '--level':
           level = int.tryParse(next()) ?? 0;
         case '--tile':
@@ -131,6 +172,16 @@ class _Args {
           path ??= arg;
       }
     }
-    return _Args(path: path, series: series, level: level, tile: tile, region: region, out: out);
+    return _Args(
+      path: path,
+      series: series,
+      channel: channel,
+      composite: composite,
+      window: window,
+      level: level,
+      tile: tile,
+      region: region,
+      out: out,
+    );
   }
 }

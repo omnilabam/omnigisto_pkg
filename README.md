@@ -29,6 +29,7 @@ A lightweight, fast, and memory-efficient Dart & Flutter library for reading Ape
 - **Hamamatsu Support**: Reads NDPI extended 64-bit offsets, VMS JPEG mosaics, and VMU/NGR 12-bit RGB data through the same API and result classes; no native OpenSlide dependency is required.
 - **Virtual Tiling & Region Decoding**: Automatically aggregates 8-pixel micro-tiles in Hamamatsu NDPI into standard tiles (e.g., 256x256 or 512x512) for smooth, lag-free UI rendering. Provides OpenSlide-compatible arbitrary rectangular region decoding (`readRegion(x, y, w, h)`).
 - **DICOM WSI Support**: Reads tiled DICOM Whole Slide Images (multi-frame, concatenated instances, JPEG baseline/lossless and JPEG 2000), supporting pyramids, tile extraction, and OpenSlide-compatible region decoding without external C libraries.
+- **HTAN Multiplexed DICOM WSI & 16-bit Fluorescence (CyCIF)**: Groups multi-channel and Z-stack DICOM WSI datasets by resolution matrix (`TotalPixelMatrixColumns` / `TotalPixelMatrixRows`) using `DimensionIndexSequence`, `OpticalPathSequence`, `SharedFunctionalGroupsSequence`, and `PerFrameFunctionalGroupsSequence` (`Channel`, `OpticalPathIdentifier`, `SliceProgressiveIndex`). Supports active marker selection, DAPI + 2–3+ markers pseudo-color RGB compositing, and 16-bit monochrome Window/Level (`WindowCenter` / `WindowWidth`) normalization to 8-bit for Skia/Flutter textures.
 - **Complete DICOM PACS Networking**: Native, lightweight pure-Dart implementation of DICOM network services over TCP: Verification (C-ECHO), Query (C-FIND at STUDY level), Retrieval (C-MOVE and C-GET with embedded Storage SCP and disk streaming), and Storage (C-STORE with batching, PDU fragmentation, and annotation encapsulation). All operations provide typed error codes and comprehensive response models.
 - **Cross-Platform**: Works across all platforms supported by Dart `dart:io` (Flutter for Android, iOS, macOS, Windows, Linux).
 
@@ -799,7 +800,7 @@ When `result.statusCode` (or `error.statusCode`) is returned:
 
 ## DICOM Whole Slide Image (WSI) Reading
 
-Open a single DICOM WSI instance or a folder containing concatenated multi-part instances using `openDicomSlide`:
+Open a single DICOM WSI instance or a folder containing concatenated or multi-channel instances using `openDicomSlide` (or `openSvsFile`):
 
 ```dart
 final slide = await openDicomSlide('/path/to/dicom_folder');
@@ -809,7 +810,7 @@ if (slide != null) {
     print('Resolution levels: ${meta.levels.length}');
     for (int i = 0; i < meta.levels.length; i++) {
       final level = meta.levels[i];
-      print('Level $i: ${level.width}x${level.height}, Tile: ${level.tileWidth}x${level.tileHeight}');
+      print('Level $i: ${level.width}x${level.height}, Tile: ${level.tileWidth}x${level.tileHeight}, Downsample: ${level.downsample}');
     }
 
     // Read a specific tile
@@ -817,6 +818,56 @@ if (slide != null) {
 
     // Decode an arbitrary region (OpenSlide-compatible readRegion)
     final img.Image? region = await slide.readRegion(0, 100, 200, 512, 512);
+  } finally {
+    await slide.close();
+  }
+}
+```
+
+### HTAN Multiplexed DICOM WSI (CyCIF / Multi-Channel & 16-bit Window/Level)
+
+For multiplexed fluorescence datasets (such as HTAN CyCIF slides with 10–60+ markers and/or Z-stacks):
+- **Resolution & Channel Grouping**: Pyramid levels are grouped by matrix dimensions (`TotalPixelMatrixColumns` x `TotalPixelMatrixRows`), while channels and Z-slices (`DimensionIndexSequence`, `OpticalPathSequence`, `SharedFunctionalGroupsSequence`, `PerFrameFunctionalGroupsSequence`, `OpticalPathIdentifier`, `Channel`, `SliceProgressiveIndex`) are indexed within each resolution level instead of producing a flat list of 144+ levels.
+- **Active Channel Selection**: Select any channel by index (`0, 1, ...`) or marker name (e.g. `'DAPI'`, `'CD3'`, `'CD8'`, `'Pan-CK'`).
+- **Pseudo-Color RGB Composite**: Blend DAPI (Blue) with 2–3+ markers (Green, Red, Cyan, Magenta, Yellow) into an 8-bit RGB composite tile or region.
+- **16-bit Grayscale & Window/Level (`16 -> 8` bit)**: Normalizes 16-bit monochrome tiles using DICOM `WindowCenter` / `WindowWidth` (or custom/auto windowing) and `RescaleSlope` / `RescaleIntercept` into 8-bit RGB images ready for Skia/Flutter textures.
+
+```dart
+final slide = await openDicomSlide('/path/to/htan_multiplex_folder');
+if (slide != null) {
+  try {
+    // 1. Inspect grouped pyramid levels and available fluorescence channels (markers)
+    print('Pyramid levels: ${slide.levels.length}');
+    print('Channels (${slide.channelCount}):');
+    for (final ch in slide.channels) {
+      print('  [${ch.index}] id=${ch.id}, name=${ch.name}, isDapi=${ch.isDapi}');
+    }
+
+    // 2. Select a single active marker and customize 16-bit Window/Level
+    slide.selectChannel(
+      'CD3',
+      displayColor: DicomChannelBlend.green, // optional pseudo-color tint
+      windowCenter: 2000,
+      windowWidth: 4000,
+    );
+    final img.Image? singleMarkerTile = await extractSvsTileAsImage(slide, 0, 0, 0);
+
+    // 3. Or configure a pseudo-color RGB composite (DAPI + 2-3 markers)
+    slide.configureDapiComposite(
+      dapiChannel: 'DAPI', // auto-detected if omitted
+      markers: ['CD3', 'CD8', 'Pan-CK'],
+      markerColors: [
+        DicomChannelBlend.green,
+        DicomChannelBlend.red,
+        DicomChannelBlend.cyan,
+      ],
+      windowCenter: 2000,
+      windowWidth: 4000,
+    );
+
+    // Subsequent tile and region calls render the blended RGB composite:
+    final img.Image? compositeTile = await extractSvsTileAsImage(slide, 0, 0, 0);
+    final img.Image? compositeRegion = await readRegion(slide, 0, 0, 0, 512, 512);
   } finally {
     await slide.close();
   }
@@ -831,11 +882,19 @@ if (slide != null) {
 
 | Function | Description |
 | :--- | :--- |
-| `Future<SvsFile?> openSvsFile(String path, {int maxConcurrency = 4, bool? virtualTiling, int? virtualTileWidth, int? virtualTileHeight, int? mcuRowsPerTile})` | Opens SVS/TIFF/BigTIFF, Hamamatsu NDPI, or a VMS/VMU index with optional virtual tiling. |
-| `Future<DicomSlide?> openDicomSlide(String path, {String? seriesInstanceUid, int maxConcurrency = 4})` | Opens a DICOM WSI instance file or directory of instances with multi-level pyramid support. |
+| `Future<SvsFile?> openSvsFile(String path, {int maxConcurrency = 4, bool? virtualTiling, int? virtualTileWidth, int? virtualTileHeight, int? mcuRowsPerTile, String? seriesInstanceUid, Object? activeChannel, int activeSlice = 0, List<DicomChannelBlend>? compositeChannels, double? windowCenter, double? windowWidth, bool autoWindowLevel = false})` | Opens SVS/TIFF/BigTIFF, Hamamatsu NDPI, VMS/VMU index, or DICOM WSI file/folder with optional virtual tiling and multiplex channel settings. |
+| `Future<DicomSlide?> openDicomSlide(String path, {String? seriesInstanceUid, int maxConcurrency = 4, Object? activeChannel, int activeSlice = 0, List<DicomChannelBlend>? compositeChannels, double? windowCenter, double? windowWidth, bool autoWindowLevel = false})` | Opens a DICOM WSI instance file or directory of instances with resolution grouping and multi-channel support. |
+| `List<DicomChannelInfo> getSlideChannels(SvsFile svs)` | Returns the list of fluorescence/optical path channels available on a DICOM slide. |
+| `bool selectSlideChannel(SvsFile svs, Object channelIndexOrName, {int? displayColor, double? windowCenter, double? windowWidth, int? slice})` | Selects a single active channel by index or marker name on an open slide. |
+| `List<DicomChannelBlend> configureSlideDapiComposite(SvsFile svs, {Object? dapiChannel, required List<Object> markers, List<int>? markerColors, int dapiColor = DicomChannelBlend.blueDapi, double? windowCenter, double? windowWidth, bool? autoWindow})` | Configures a pseudo-colored RGB composite combining DAPI and 2–3+ fluorescence markers. |
+| `void setSlideCompositeChannels(SvsFile svs, List<DicomChannelBlend>? compositeChannels, {int? slice})` | Sets or clears custom multi-channel RGB composite blending rules. |
+| `void setSlideWindowLevel(SvsFile svs, {double? center, double? width, bool? auto})` | Sets Window Center / Window Width for 16-bit grayscale to 8-bit normalization. |
+| `Uint8List normalize16BitGrayscaleTo8Bit(Uint8List bytes, {required int width, required int height, Endian endian, int bitsStored, int highBit, bool isSigned, double? windowCenter, double? windowWidth, double rescaleSlope, double rescaleIntercept, bool invert, bool autoWindow})` | Normalizes 16-bit monochrome pixel data to 8-bit grayscale (`16 -> 8` bit) using DICOM Window Center / Window Width. |
+| `img.Image decode16BitGrayscaleToImage(Uint8List bytes, {required int width, required int height, ...})` | Normalizes 16-bit monochrome pixel data and returns an 8-bit RGB `img.Image` ready for Skia/Flutter textures. |
+| `DicomWindowLevel computeAutoWindowLevel16Bit(Uint8List bytes, ...)` | Computes automatic Window Center and Window Width from 16-bit pixel min/max range. |
 | `Future<SvsMetadata?> readSvsMetadata(SvsFile svs)` | Reads basic metadata of the primary image (including `displayColor`). |
 | `Future<SvsFullMetadata?> readFullSvsMetadata(SvsFile svs)` | Reads all pyramid levels and associated image metadata. |
-| `Future<img.Image?> readRegion(SvsFile svs, int layerIndex, int x, int y, int width, int height, {bool applyColorScheme = true, bool applyDisplayColor = true, int? displayColor, CancellationToken? cancelToken})` | OpenSlide-compatible arbitrary rectangle region decoding across SVS and Hamamatsu slides. |
+| `Future<img.Image?> readRegion(SvsFile svs, int layerIndex, int x, int y, int width, int height, {bool applyColorScheme = true, bool applyDisplayColor = true, int? displayColor, int? channel, String? channelName, int? slice, List<DicomChannelBlend>? compositeChannels, double? windowCenter, double? windowWidth, bool? autoWindow, CancellationToken? cancelToken})` | OpenSlide-compatible arbitrary rectangle region decoding across SVS, Hamamatsu, and DICOM slides. |
 | `Future<img.Image?> extractSvsRegionAsImage(SvsFile svs, int layerIndex, int x, int y, int width, int height, ...)` | Alias for `readRegion`. |
 | `Future<Uint8List?> extractSvsRegion(SvsFile svs, int layerIndex, int x, int y, int width, int height, ...)` | Extracts a rectangular region as encoded JPEG bytes. |
 | `void enableVirtualTiling(SvsFile svs, {int? virtualTileWidth, int? virtualTileHeight, int? mcuRowsPerTile})` | Enables virtual tiling on an open Hamamatsu slide. |
@@ -844,8 +903,8 @@ if (slide != null) {
 | `Future<Uint8List?> extractSvsImageAsJpeg(SvsFile svs, String type, {int quality = 90, bool applyColorScheme = true, bool applyDisplayColor = true, int? displayColor})` | Extracts JPEG encoded byte data for `'thumbnail'`, `'label'`, or `'macro'`. |
 | `Future<Uint8List?> extractSvsImage(SvsFile svs, String type)` | Extracts raw bytes for `'thumbnail'`, `'label'`, or `'macro'`. |
 | `Future<Uint8List?> extractSvsLevelImage(SvsFile svs, int layerIndex, {CancellationToken? cancelToken})` | Extracts raw whole-image bytes for a resolution layer. |
-| `Future<img.Image?> extractSvsTileAsImage(SvsFile svs, int layerIndex, int tileX, int tileY, {bool applyColorScheme = true, bool applyDisplayColor = true, int? displayColor, CancellationToken? cancelToken})` | Extracts and decodes `img.Image` for a specific tile. |
-| `Future<Uint8List?> extractSvsTile(SvsFile svs, int layerIndex, int tileX, int tileY, {CancellationToken? cancelToken})` | Extracts raw bytes for a specific tile. |
+| `Future<img.Image?> extractSvsTileAsImage(SvsFile svs, int layerIndex, int tileX, int tileY, {bool applyColorScheme = true, bool applyDisplayColor = true, int? displayColor, int? channel, String? channelName, int? slice, List<DicomChannelBlend>? compositeChannels, double? windowCenter, double? windowWidth, bool? autoWindow, CancellationToken? cancelToken})` | Extracts and decodes `img.Image` for a specific tile. |
+| `Future<Uint8List?> extractSvsTile(SvsFile svs, int layerIndex, int tileX, int tileY, {int? channel, String? channelName, int? slice, CancellationToken? cancelToken})` | Extracts raw bytes for a specific tile. |
 | `int? parseDisplayColor(dynamic value)` | Utility function to parse Aperio `DisplayColor` strings (decimal, hex, `#RRGGBB`, `0xRRGGBB`) or integers into an integer RGB value. |
 | `Future<DicomEchoResult> DicomEchoClient.echo({required String host, required int port, required String calledAeTitle, required String callingAeTitle, Duration timeout})` | DICOM Verification (C-ECHO). Failures are a `DicomEchoErrorCode` plus `DicomEchoException`, not a caller-supplied message string. |
 | `Future<DicomFindResult> DicomFindClient.find({required String host, required int port, required String calledAeTitle, required String callingAeTitle, required DicomFindQuery query, Duration timeout, int maxResults})` | Study-level C-FIND. Failures are a `DicomFindErrorCode` plus `DicomFindException`, not a caller-supplied message string. |
@@ -860,9 +919,13 @@ if (slide != null) {
 | Class | Description |
 | :--- | :--- |
 | `SvsFile` | Encapsulates the `RandomAccessFile`, endianness, `isBigTiff` flag, first IFD offset, and cached global tables/colors. Call `close()` when done. |
-| `DicomSlide` | Encapsulates a multi-resolution DICOM WSI slide across one or more concatenated files. Call `close()` when finished. |
-| `DicomRaster` | Represents a single resolution layer or associated raster from a DICOM WSI series. |
-| `DicomFile` | Open DICOM Part 10 file handle with frame indexing and offset tables. |
+| `DicomSlide` / `DicomSlideFile` | Encapsulates a multi-resolution, multi-channel DICOM WSI slide across one or more files. Call `close()` when finished. |
+| `DicomRaster` | Represents a single resolution layer or associated raster from a DICOM WSI series, grouping all channels and focal planes at that matrix size. |
+| `DicomChannelInfo` | Metadata for an optical path / fluorescence channel (`index`, `id`, `name`, `description`, `displayColor`, `illuminationWaveLength`, `windowCenter`, `windowWidth`, `isDapi`). |
+| `DicomChannelBlend` | Configuration for a channel in a pseudo-colored RGB composite (`channelIndex`, `channelName`, `color`, `weight`, `windowCenter`, `windowWidth`). |
+| `DicomDimensionIndex` | Parsed entry from `DimensionIndexSequence` (`dimensionIndexPointer`, `functionalGroupPointer`, `descriptionLabel`). |
+| `DicomWindowLevel` | Window Center and Window Width pair for 16-bit grayscale dynamic range normalization. |
+| `DicomFile` | Open DICOM Part 10 file handle with frame indexing, dimension indices, optical paths, and offset tables. |
 | `DicomMetadata` | Parsed header metadata for a DICOM WSI instance. |
 | `CancellationToken` | Allows cancelling in-flight I/O reads, waiting queues, and heavy tile decompressions (JPEG 2000, LZW, color transformations). |
 | `SvsMetadata` | Contains `width`, `height`, `tileWidth`, `tileHeight`, `compression`, `displayColor`, and `properties` map for the primary image. |

@@ -95,8 +95,9 @@ class DicomRetrieveException implements Exception {
   @override
   String toString() {
     final extra = detail;
-    if (extra == null || extra.isEmpty)
+    if (extra == null || extra.isEmpty) {
       return 'DicomRetrieveException(${code.name})';
+    }
     return 'DicomRetrieveException(${code.name}: $extra)';
   }
 }
@@ -143,12 +144,14 @@ class DicomRetrieveResult {
   String get message {
     final failure = error;
     if (failure != null) {
-      if (isSuccess && receivedCount > 0)
+      if (isSuccess && receivedCount > 0) {
         return '${failure.message} (received $receivedCount files)';
+      }
       return failure.message;
     }
-    if (isSuccess)
+    if (isSuccess) {
       return 'DICOM retrieval succeeded (received $receivedCount files)';
+    }
     return 'DICOM retrieval failed';
   }
 }

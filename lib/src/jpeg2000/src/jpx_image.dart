@@ -167,6 +167,11 @@ class JpxImage {
   /// DICOM `YBR_FULL_422` keeps chroma outside the JPEG 2000 multiple
   /// component transform, so the codestream itself does not request ICT.
   bool _convertYbrFull422 = false;
+  double? _windowCenter;
+  double? _windowWidth;
+  double _rescaleSlope = 1.0;
+  double _rescaleIntercept = 0.0;
+  bool _invertMonochrome1 = false;
 
   /// Decoded image tiles.
   ///
@@ -193,8 +198,21 @@ class JpxImage {
   ///
   /// When [convertYbrFull422] is true, decoded samples are treated as
   /// DICOM `YBR_FULL_422` and converted to RGB after chroma upsampling.
-  void parse(Uint8List data, {bool convertYbrFull422 = false}) {
+  void parse(
+    Uint8List data, {
+    bool convertYbrFull422 = false,
+    double? windowCenter,
+    double? windowWidth,
+    double rescaleSlope = 1.0,
+    double rescaleIntercept = 0.0,
+    bool invertMonochrome1 = false,
+  }) {
     _convertYbrFull422 = convertYbrFull422;
+    _windowCenter = windowCenter;
+    _windowWidth = windowWidth;
+    _rescaleSlope = rescaleSlope;
+    _rescaleIntercept = rescaleIntercept;
+    _invertMonochrome1 = invertMonochrome1;
     if (data.length < 2) {
       throw JpxError('Invalid data');
     }
@@ -205,6 +223,11 @@ class JpxImage {
         0,
         data.length,
         convertYbrFull422: convertYbrFull422,
+        windowCenter: windowCenter,
+        windowWidth: windowWidth,
+        rescaleSlope: rescaleSlope,
+        rescaleIntercept: rescaleIntercept,
+        invertMonochrome1: invertMonochrome1,
       );
       return;
     }
@@ -262,6 +285,11 @@ class JpxImage {
             position,
             position + dataLength,
             convertYbrFull422: convertYbrFull422,
+            windowCenter: windowCenter,
+            windowWidth: windowWidth,
+            rescaleSlope: rescaleSlope,
+            rescaleIntercept: rescaleIntercept,
+            invertMonochrome1: invertMonochrome1,
           );
           break;
         case 0x6a502020: // jP
@@ -337,8 +365,18 @@ class JpxImage {
     int start,
     int end, {
     bool convertYbrFull422 = false,
+    double? windowCenter,
+    double? windowWidth,
+    double rescaleSlope = 1.0,
+    double rescaleIntercept = 0.0,
+    bool invertMonochrome1 = false,
   }) {
     _convertYbrFull422 = convertYbrFull422;
+    _windowCenter = windowCenter ?? _windowCenter;
+    _windowWidth = windowWidth ?? _windowWidth;
+    _rescaleSlope = rescaleSlope;
+    _rescaleIntercept = rescaleIntercept;
+    _invertMonochrome1 = invertMonochrome1 || _invertMonochrome1;
     final context = <String, dynamic>{};
     var doNotRecover = false;
     try {
@@ -1392,38 +1430,91 @@ class JpxImage {
             ? transformedTiles[3]['items'] as Float32List
             : null;
 
-        final shift0 = _i(_m(components[0])['precision']) - 8;
-        final offset0 = _scaled128(shift0) + 0.5;
+        final precision0 = _i(_m(components[0])['precision']);
+        final isSigned0 = _b(_m(components[0])['isSigned']);
+        bitsPerComponent = precision0;
 
-        final shift1 =
-            componentsCount >= 2 ? _i(_m(components[1])['precision']) - 8 : 0;
+        if (componentsCount == 1 &&
+            (_windowCenter != null && _windowWidth != null ||
+                _rescaleSlope != 1.0 ||
+                _rescaleIntercept != 0.0 ||
+                _invertMonochrome1 ||
+                precision0 > 8)) {
+          final dcOffset =
+              isSigned0 ? 0.0 : (1 << (precision0 - 1)).toDouble();
+          final maxRaw = isSigned0
+              ? ((1 << (precision0 - 1)) - 1).toDouble()
+              : ((1 << precision0) - 1).toDouble();
+          final minRaw =
+              isSigned0 ? -(1 << (precision0 - 1)).toDouble() : 0.0;
+          final defaultMin = minRaw * _rescaleSlope + _rescaleIntercept;
+          final defaultMax = maxRaw * _rescaleSlope + _rescaleIntercept;
+          final c = _windowCenter ?? ((defaultMin + defaultMax) * 0.5);
+          final w = _windowWidth ?? (defaultMax - defaultMin).abs();
+          final low = c - w * 0.5;
+          final high = c + w * 0.5;
+          final invW = w > 1.0 ? (255.0 / w) : 0.0;
 
-        final offset1 = componentsCount >= 2 ? _scaled128(shift1) + 0.5 : 0.0;
+          for (var j = 0, p = 0; j < count; j++, p += 4) {
+            final raw = items0[j] + dcOffset;
+            final x = raw * _rescaleSlope + _rescaleIntercept;
+            int v;
+            if (w <= 1.0) {
+              v = x <= c - 0.5 ? 0 : 255;
+            } else if (x <= low) {
+              v = 0;
+            } else if (x >= high) {
+              v = 255;
+            } else {
+              v = ((x - low) * invW).round();
+              if (v < 0) {
+                v = 0;
+              } else if (v > 255) {
+                v = 255;
+              }
+            }
+            if (_invertMonochrome1) {
+              v = 255 - v;
+            }
+            out[p] = v;
+            out[p + 1] = v;
+            out[p + 2] = v;
+            out[p + 3] = 255;
+          }
+        } else {
+          final shift0 = precision0 - 8;
+          final offset0 = _scaled128(shift0) + 0.5;
 
-        final shift2 =
-            componentsCount >= 3 ? _i(_m(components[2])['precision']) - 8 : 0;
+          final shift1 =
+              componentsCount >= 2 ? _i(_m(components[1])['precision']) - 8 : 0;
 
-        final offset2 = componentsCount >= 3 ? _scaled128(shift2) + 0.5 : 0.0;
+          final offset1 = componentsCount >= 2 ? _scaled128(shift1) + 0.5 : 0.0;
 
-        final shift3 =
-            componentsCount >= 4 ? _i(_m(components[3])['precision']) - 8 : 0;
+          final shift2 =
+              componentsCount >= 3 ? _i(_m(components[2])['precision']) - 8 : 0;
 
-        final offset3 = componentsCount >= 4 ? _scaled128(shift3) + 0.5 : 0.0;
+          final offset2 = componentsCount >= 3 ? _scaled128(shift2) + 0.5 : 0.0;
 
-        for (var j = 0, p = 0; j < count; j++, p += 4) {
-          out[p] = _clamp8(_rightShiftNum(items0[j] + offset0, shift0));
+          final shift3 =
+              componentsCount >= 4 ? _i(_m(components[3])['precision']) - 8 : 0;
 
-          out[p + 1] = items1 != null
-              ? _clamp8(_rightShiftNum(items1[j] + offset1, shift1))
-              : out[p];
+          final offset3 = componentsCount >= 4 ? _scaled128(shift3) + 0.5 : 0.0;
 
-          out[p + 2] = items2 != null
-              ? _clamp8(_rightShiftNum(items2[j] + offset2, shift2))
-              : out[p];
+          for (var j = 0, p = 0; j < count; j++, p += 4) {
+            out[p] = _clamp8(_rightShiftNum(items0[j] + offset0, shift0));
 
-          out[p + 3] = items3 != null
-              ? _clamp8(_rightShiftNum(items3[j] + offset3, shift3))
-              : 255;
+            out[p + 1] = items1 != null
+                ? _clamp8(_rightShiftNum(items1[j] + offset1, shift1))
+                : out[p];
+
+            out[p + 2] = items2 != null
+                ? _clamp8(_rightShiftNum(items2[j] + offset2, shift2))
+                : out[p];
+
+            out[p + 3] = items3 != null
+                ? _clamp8(_rightShiftNum(items3[j] + offset3, shift3))
+                : 255;
+          }
         }
       }
 
